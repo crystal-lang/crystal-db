@@ -18,4 +18,13 @@ describe DB::Connection do
       cnn.server_version.should be_nil
     end
   end
+
+  describe DB::Connection::Options do
+    it "uses each option's own default when params are absent" do
+      default = DB::Connection::Options.new(prepared_statements: false, prepared_statements_cache: true)
+      options = DB::Connection::Options.from_http_params(HTTP::Params.new, default)
+      options.prepared_statements.should be_false
+      options.prepared_statements_cache.should be_true
+    end
+  end
 end

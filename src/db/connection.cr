@@ -34,7 +34,7 @@ module DB
       def self.from_http_params(params : HTTP::Params, default = Options.new)
         Options.new(
           prepared_statements: DB.fetch_bool(params, "prepared_statements", default.prepared_statements),
-          prepared_statements_cache: DB.fetch_bool(params, "prepared_statements_cache", default.prepared_statements)
+          prepared_statements_cache: DB.fetch_bool(params, "prepared_statements_cache", default.prepared_statements_cache)
         )
       end
     end
