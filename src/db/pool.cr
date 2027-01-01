@@ -50,8 +50,10 @@ module DB
     @total = [] of T
     # connections available for checkout
     @idle = Set(T).new
-    # connections waiting to be stablished (they are not in *@idle* nor in *@total*)
+    # connections waiting to be established (they are not in *@idle* nor in *@total* nor in *@waiting_checkouts*)
     @inflight : Int32
+    # checkouts waiting for a connection
+    @waiting_checkouts : Int32
 
     # Sync state
 
@@ -79,67 +81,88 @@ module DB
       @retry_attempts = pool_options.retry_attempts
       @retry_delay = pool_options.retry_delay
 
-      @availability_channel = Channel(Nil).new
+      # availability_channel is buffered to cover the race condition gap between a release's send and a checkout's receive.
+      @availability_channel = Channel(Nil).new(1)
       @inflight = 0
-      @mutex = Mutex.new
+      @waiting_checkouts = 0
 
-      @initial_pool_size.times { build_resource }
+      # Mutex needs to be reentrant because closing a resource in release or close can call delete while already holding the mutex.
+      @mutex = Mutex.new(:reentrant)
+
+      @initial_pool_size.times do
+        resource = @factory.call
+        @total << resource
+        @idle << resource
+      end
     end
 
     # close all resources in the pool
     def close : Nil
-      @total.each &.close
-      @total.clear
-      @idle.clear
+      sync do
+        # Closing a connection can remove it from @total, so iterate over a copy.
+        @total.dup.each &.close
+        @total.clear
+        @idle.clear
+      end
     end
 
     record Stats,
       open_connections : Int32,
       idle_connections : Int32,
       in_flight_connections : Int32,
-      max_connections : Int32
+      max_connections : Int32,
+      waiting_checkouts : Int32 = 0
 
     # Returns stats of the pool
     def stats
-      Stats.new(
-        open_connections: @total.size,
-        idle_connections: @idle.size,
-        in_flight_connections: @inflight,
-        max_connections: @max_pool_size,
-      )
+      sync do
+        Stats.new(
+          open_connections: @total.size,
+          idle_connections: @idle.size,
+          in_flight_connections: @inflight,
+          max_connections: @max_pool_size,
+          waiting_checkouts: @waiting_checkouts,
+        )
+      end
     end
 
     def checkout : T
       res = sync do
-        resource = nil
+        deadline = nil
+        timed_out = false
 
-        until resource
-          resource = if @idle.empty?
-                       if can_increase_pool?
-                         @inflight += 1
-                         begin
-                           r = unsync { build_resource }
-                         ensure
-                           @inflight -= 1
-                         end
-                         r
-                       else
-                         unsync { wait_for_available }
-                         # The wait for available can unlock
-                         # multiple fibers waiting for a resource.
-                         # Although only one will pick it due to the lock
-                         # in the end of the unsync, the pick_available
-                         # will return nil
-                         pick_available
-                       end
-                     else
-                       pick_available
-                     end
+        loop do
+          # Check for (or build) a resource immediately if:
+          #   - this checkout was already in wait_for_available (deadline is set), OR
+          #   - fast-path if no other checkouts are waiting for a connection (@waiting_checkouts is 0)
+          # This gives priority to already-waiting checkouts over fresh checkouts, preventing starvation,
+          # while still allowing fresh checkouts to proceed immediately if no one is waiting.
+          if deadline || @waiting_checkouts == 0
+            if resource = pick_available
+              @idle.delete resource
+              notify_waiter if !@idle.empty? || can_increase_pool?
+              break resource
+            end
+
+            break build_resource if can_increase_pool?
+          end
+
+          # Raise on timeout only after checking for a resource one last time.
+          # (This ordering helps in case another checkout got notified but not scheduled yet, such as blocked due
+          # to a limited execution context. It allows the checkout which just hit the timeout to cut in line rather than failing.)
+          if timed_out
+            raise DB::PoolTimeout.new("Could not check out a connection in #{@checkout_timeout} seconds")
+          end
+
+          # Register this checkout in @waiting_checkouts so another checkout can't fast-path grab the resource before this one.
+          deadline ||= monotonic_time + @checkout_timeout.seconds
+          @waiting_checkouts += 1
+          begin
+            timed_out = unsync { !wait_for_available(deadline) }
+          ensure
+            @waiting_checkouts -= 1
+          end
         end
-
-        @idle.delete resource
-
-        resource
       end
 
       if res.responds_to?(:before_checkout)
@@ -159,8 +182,6 @@ module DB
     end
 
     def release(resource : T) : Nil
-      idle_pushed = false
-
       sync do
         if resource.responds_to?(:closed?) && resource.closed?
           @total.delete(resource)
@@ -169,18 +190,15 @@ module DB
           if resource.responds_to?(:after_release)
             resource.after_release
           end
-          idle_pushed = true
         else
           resource.close
           @total.delete(resource)
         end
-      end
 
-      if idle_pushed
-        select
-        when @availability_channel.send(nil)
-        else
-        end
+        # Always try to wake a waiting checkout after a release:
+        # The released resource was either added to the idle pool, or was closed and deleted,
+        # and either way frees a spot for a new checkout.
+        notify_waiter
       end
     end
 
@@ -207,7 +225,7 @@ module DB
           # if the connection is lost it will be closed by
           # the exception to release resources
           # we still need to remove it from the known pool.
-          sync { delete(e.resource) }
+          delete(e.resource)
           last_error = e
         rescue e : PoolResourceRefused
           # a ConnectionRefused means a new connection
@@ -235,17 +253,31 @@ module DB
 
     # :nodoc:
     def delete(resource : T)
-      @total.delete(resource)
-      @idle.delete(resource)
+      sync do
+        removed = @total.delete(resource)
+        @idle.delete(resource)
+
+        # A connection may already have discarded itself before retry calls delete.
+        notify_waiter if removed
+      end
     end
 
     private def build_resource : T
-      resource = @factory.call
-      sync do
-        @total << resource
-        @idle << resource
-      end
+      @inflight += 1
+
+      # Let another waiter start connecting in a different Fiber
+      # while this build_resource's @factory.call is running in this Fiber.
+      notify_waiter if can_increase_pool?
+
+      resource = unsync { @factory.call }
+      @total << resource
       resource
+    rescue ex
+      # A failed connection attempt also frees a spot in the pool, so notify anyone waiting.
+      notify_waiter
+      raise ex
+    ensure
+      @inflight -= 1
     end
 
     private def can_increase_pool?
@@ -260,11 +292,35 @@ module DB
       @idle.first?
     end
 
-    private def wait_for_available
+    private def notify_waiter
+      return if @waiting_checkouts == 0
+
+      # We only need to buffer one notification on @availability_channel.
+      # We can discard if there's already one pending, rather than blocking.
+      # This is okay because each checkout wakes another waiter if capacity remains.
+      select
+      when @availability_channel.send(nil)
+      else
+      end
+    end
+
+    private def monotonic_time
+      {% if Time.class.has_method?(:instant) %}
+        Time.instant
+      {% else %}
+        Time.monotonic
+      {% end %}
+    end
+
+    private def wait_for_available(deadline) : Bool
+      remaining = deadline - monotonic_time
+      return false if remaining <= Time::Span.zero
+
       select
       when @availability_channel.receive
-      when timeout(@checkout_timeout.seconds)
-        raise DB::PoolTimeout.new("Could not check out a connection in #{@checkout_timeout} seconds")
+        true
+      when timeout(remaining)
+        false
       end
     end
 
