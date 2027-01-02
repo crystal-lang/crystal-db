@@ -1,6 +1,14 @@
 require "./spec_helper"
 
 describe DB::Database do
+  it "closes all idle connections when the database closes" do
+    with_dummy("dummy://host?initial_pool_size=2&max_idle_pool_size=2") do |db|
+      db.pool.stats.open_connections.should eq(2)
+    end
+
+    DummyDriver::DummyConnection.connections.count(&.closed?).should eq(2)
+  end
+
   it "allows connection initialization" do
     cnn_setup = 0
     DB.open "dummy://localhost:1027?initial_pool_size=2&max_pool_size=4&max_idle_pool_size=1" do |db|

@@ -88,7 +88,8 @@ module DB
 
     # close all resources in the pool
     def close : Nil
-      @total.each &.close
+      # Closing a connection can remove it from @total through Database#discard.
+      @total.dup.each &.close
       @total.clear
       @idle.clear
     end
